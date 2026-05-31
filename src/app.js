@@ -1,3 +1,4 @@
+import "../src/config/dotenv.js";
 import cookieParser from "cookie-parser";
 import cors from "cors";
 import express from "express";
@@ -5,6 +6,7 @@ import rateLimit from "express-rate-limit";
 import mongoSanitize from "express-mongo-sanitize";
 import helmet from "helmet";
 import morgan from "morgan";
+import { env } from "./config/env.js";
 
 import { errorHandler } from "./middleware/error.middleware.js";
 import { notFound } from "./middleware/not-found.middleware.js";
@@ -15,7 +17,7 @@ const app = express();
 
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "*",
+    origin: env.clientUrl,
     credentials: true,
   }),
 );
@@ -45,5 +47,5 @@ app.use("/api/auth", authRouter);
 
 app.use(notFound);
 app.use(errorHandler);
-
+app.set("trust proxy", 1);
 export { app };

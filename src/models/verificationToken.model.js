@@ -24,6 +24,12 @@ const verificationTokenSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    targetEmail: {
+      type: String,
+      lowercase: true,
+      trim: true,
+      default: null,
+    },
     usedAt: {
       type: Date,
       default: null,

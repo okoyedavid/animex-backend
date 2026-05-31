@@ -6,9 +6,13 @@ const signAccessToken = (payload) =>
   });
 
 const signRefreshToken = (payload) =>
-  jwt.sign(payload, process.env.REFRESH_TOKEN_SECRET || process.env.JWT_SECRET, {
-    expiresIn: process.env.REFRESH_TOKEN_EXPIRES_IN || "7d",
-  });
+  jwt.sign(
+    payload,
+    process.env.REFRESH_TOKEN_SECRET || process.env.JWT_SECRET,
+    {
+      expiresIn: process.env.REFRESH_TOKEN_EXPIRES_IN || "7d",
+    },
+  );
 
 const verifyAccessToken = (token) => jwt.verify(token, process.env.JWT_SECRET);
 

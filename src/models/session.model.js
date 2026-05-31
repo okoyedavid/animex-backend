@@ -8,44 +8,78 @@ const sessionSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
-    refreshTokenHash: {
-      type: String,
-      required: true,
-      trim: true,
-    },
+
     sessionId: {
       type: String,
       required: true,
       unique: true,
       trim: true,
     },
+
+    refreshTokenHash: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+
     userAgent: {
       type: String,
       trim: true,
       default: null,
     },
-    ip: {
+
+    deviceName: {
       type: String,
       trim: true,
       default: null,
     },
+
+    ipAddress: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    city: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    region: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    country: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    lastSeenAt: {
+      type: Date,
+      default: Date.now,
+      index: true,
+    },
+
     createdAt: {
       type: Date,
       default: Date.now,
     },
-    lastSeenAt: {
-      type: Date,
-      default: Date.now,
-    },
+
     expiresAt: {
       type: Date,
       required: true,
       index: true,
     },
+
     revokedAt: {
       type: Date,
       default: null,
     },
+
     replacedBySessionId: {
       type: String,
       trim: true,
@@ -63,6 +97,8 @@ const sessionSchema = new mongoose.Schema(
     },
   },
 );
+
+sessionSchema.index({ userId: 1, revokedAt: 1 });
 
 const Session = mongoose.model("Session", sessionSchema);
 

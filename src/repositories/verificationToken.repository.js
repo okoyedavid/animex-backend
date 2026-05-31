@@ -20,8 +20,22 @@ const markVerificationTokenUsed = (tokenHash) =>
     { new: true },
   );
 
+const deleteVerificationTokensForUser = (userId, purpose) => {
+  const query = {
+    userId,
+    usedAt: null,
+  };
+
+  if (purpose) {
+    query.purpose = purpose;
+  }
+
+  return VerificationToken.deleteMany(query);
+};
+
 export {
   createVerificationToken,
+  deleteVerificationTokensForUser,
   findActiveVerificationToken,
   findVerificationTokenByHash,
   markVerificationTokenUsed,

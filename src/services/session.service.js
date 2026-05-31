@@ -8,6 +8,8 @@ import { hashToken, verifyRefreshToken } from "./token.service.js";
 const createHttpError = (message, statusCode) =>
   Object.assign(new Error(message), { statusCode });
 
+const ROTATED_TOKEN_GRACE_MS = 20 * 1000;
+
 const createUserSession = async ({
   userId,
   sessionId,
@@ -90,6 +92,11 @@ const validateSession = async (refreshToken) => {
   }
 
   if (session.revokedAt && session.replacedBySessionId) {
+    const revokedAgeMs = Date.now() - session.revokedAt.getTime();
+
+    if (revokedAgeMs < ROTATED_TOKEN_GRACE_MS) {
+      throw createHttpError("Refresh token recently rotated", 409);
+    }
     await revokeSessionChain(session.replacedBySessionId);
     throw createHttpError("Refresh token reuse detected", 401);
   }
