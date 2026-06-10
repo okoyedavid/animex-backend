@@ -4,6 +4,11 @@ const createSession = (payload) => Session.create(payload);
 
 const findSessionById = (sessionId) => Session.findOne({ sessionId });
 
+const findSessionsByUserId = (userId) =>
+  Session.find({ userId })
+    .select("-refreshTokenHash")
+    .sort({ createdAt: -1 });
+
 const findActiveSessionById = (sessionId) =>
   Session.findOne({
     sessionId,
@@ -21,5 +26,6 @@ export {
   createSession,
   findActiveSessionById,
   findSessionById,
+  findSessionsByUserId,
   updateSessionById,
 };

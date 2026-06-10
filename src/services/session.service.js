@@ -1,146 +1,304 @@
 import {
-  createSession,
-  findSessionById,
-  updateSessionById,
-} from "../repositories/session.repository.js";
+  createUserSession as createUserSessionRecord,
+  findActiveUserSessionById,
+  findUserSessionById,
+  findUserSessionsByUserId,
+  revokeUserSessionsByUserId,
+  updateUserSessionById,
+} from "../repositories/user-session.repository.js";
+import {
+  createAuthSession as createAuthSessionRecord,
+  findAuthSessionById,
+  revokeAuthSessionsByUserSessionId,
+  updateAuthSessionById,
+} from "../repositories/auth-session.repository.js";
 import { hashToken, verifyRefreshToken } from "./token.service.js";
 
 const createHttpError = (message, statusCode) =>
   Object.assign(new Error(message), { statusCode });
 
 const ROTATED_TOKEN_GRACE_MS = 20 * 1000;
+const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const buildExpiresAt = (expiresAt = new Date(Date.now() + DEFAULT_SESSION_TTL_MS)) =>
+  expiresAt;
 
 const createUserSession = async ({
   userId,
-  sessionId,
-  refreshToken,
+  userSessionId,
+  currentAuthSessionId = null,
   userAgent = null,
-  ip = null,
-  expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+  deviceName = null,
+  ipAddress = null,
+  location = {},
+  expiresAt = buildExpiresAt(),
 }) => {
-  if (!userId || !sessionId || !refreshToken) {
-    throw createHttpError(
-      "User id, session id, and refresh token are required",
-      400,
-    );
+  if (!userId || !userSessionId) {
+    throw createHttpError("User id and user session id are required", 400);
   }
 
-  return createSession({
+  return createUserSessionRecord({
     userId,
-    sessionId,
-    refreshTokenHash: hashToken(refreshToken),
+    userSessionId,
+    currentAuthSessionId,
     userAgent,
-    ip,
+    deviceName,
+    ipAddress,
+    city: location.city ?? null,
+    region: location.region ?? null,
+    country: location.country ?? null,
     expiresAt,
   });
 };
 
-const rotateUserSession = async ({
-  oldSessionId,
-  newSessionId,
+const createAuthSession = async ({
   userId,
+  userSessionId,
+  sessionId,
   refreshToken,
-  userAgent = null,
-  ip = null,
-  expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+  expiresAt = buildExpiresAt(),
 }) => {
-  if (!oldSessionId || !newSessionId || !userId || !refreshToken) {
+  if (!userId || !userSessionId || !sessionId || !refreshToken) {
     throw createHttpError(
-      "Old session id, new session id, user id, and refresh token are required",
+      "User id, user session id, session id, and refresh token are required",
       400,
     );
   }
 
-  const newSession = await createSession({
+  return createAuthSessionRecord({
     userId,
+    userSessionId,
+    sessionId,
+    refreshTokenHash: hashToken(refreshToken),
+    expiresAt,
+  });
+};
+
+const touchUserSession = async ({
+  userSessionId,
+  authSessionId = null,
+  expiresAt = buildExpiresAt(),
+}) => {
+  if (!userSessionId) {
+    throw createHttpError("User session id is required", 400);
+  }
+
+  return updateUserSessionById(userSessionId, {
+    currentAuthSessionId: authSessionId,
+    lastSeenAt: new Date(),
+    expiresAt,
+  });
+};
+
+const rotateAuthSession = async ({
+  oldSessionId,
+  newSessionId,
+  userId,
+  userSessionId,
+  refreshToken,
+  expiresAt = buildExpiresAt(),
+}) => {
+  if (
+    !oldSessionId ||
+    !newSessionId ||
+    !userId ||
+    !userSessionId ||
+    !refreshToken
+  ) {
+    throw createHttpError(
+      "Old session id, new session id, user id, user session id, and refresh token are required",
+      400,
+    );
+  }
+
+  const newAuthSession = await createAuthSessionRecord({
+    userId,
+    userSessionId,
     sessionId: newSessionId,
     refreshTokenHash: hashToken(refreshToken),
-    userAgent,
-    ip,
     expiresAt,
   });
 
-  await updateSessionById(oldSessionId, {
+  await updateAuthSessionById(oldSessionId, {
     revokedAt: new Date(),
     replacedBySessionId: newSessionId,
     lastSeenAt: new Date(),
   });
 
-  return newSession;
+  const userSession = await touchUserSession({
+    userSessionId,
+    authSessionId: newSessionId,
+    expiresAt,
+  });
+
+  return { authSession: newAuthSession, userSession };
 };
 
-const revokeUserSession = async (sessionId) => {
-  if (!sessionId) {
-    throw createHttpError("Session id is required", 400);
+const revokeAuthSessionChain = async (sessionId) => {
+  let currentSessionId = sessionId;
+
+  while (currentSessionId) {
+    const authSession = await findAuthSessionById(currentSessionId);
+
+    if (!authSession) {
+      break;
+    }
+
+    if (!authSession.revokedAt) {
+      await updateAuthSessionById(currentSessionId, {
+        revokedAt: new Date(),
+      });
+    }
+
+    currentSessionId = authSession.replacedBySessionId;
+  }
+};
+
+const revokeUserSession = async (userSessionId) => {
+  if (!userSessionId) {
+    throw createHttpError("User session id is required", 400);
   }
 
-  return updateSessionById(sessionId, {
+  const userSession = await updateUserSessionById(userSessionId, {
     revokedAt: new Date(),
+    currentAuthSessionId: null,
   });
+
+  await revokeAuthSessionsByUserSessionId(userSessionId);
+
+  return userSession;
 };
 
-const validateSession = async (refreshToken) => {
+const revokeOtherUserSessions = async ({ userId, currentUserSessionId }) => {
+  if (!userId || !currentUserSessionId) {
+    throw createHttpError(
+      "User id and current user session id are required",
+      400,
+    );
+  }
+
+  const sessions = await findUserSessionsByUserId(userId);
+  const sessionsToRevoke = sessions.filter(
+    (session) =>
+      session.userSessionId !== currentUserSessionId && session.revokedAt === null,
+  );
+
+  await revokeUserSessionsByUserId(userId, currentUserSessionId);
+
+  for (const session of sessionsToRevoke) {
+    await revokeAuthSessionsByUserSessionId(session.userSessionId);
+  }
+
+  return {
+    revokedCount: sessionsToRevoke.length,
+  };
+};
+
+const validateAuthSession = async (refreshToken) => {
   if (!refreshToken) {
     throw createHttpError("Refresh token is required", 401);
   }
 
   const payload = verifyRefreshToken(refreshToken);
-  const session = await findSessionById(payload.sessionId);
+  const authSession = await findAuthSessionById(payload.sessionId);
 
-  if (!session) {
+  if (!authSession) {
     throw createHttpError("Session not found", 401);
   }
 
-  if (session.revokedAt && session.replacedBySessionId) {
-    const revokedAgeMs = Date.now() - session.revokedAt.getTime();
+  const userSessionId = payload.userSessionId ?? authSession.userSessionId;
+  const userSession = await findUserSessionById(userSessionId);
+
+  if (!userSession) {
+    throw createHttpError("User session not found", 401);
+  }
+
+  if (userSession.userId.toString() !== payload.userId) {
+    throw createHttpError("Session user mismatch", 401);
+  }
+
+  if (authSession.userSessionId !== userSession.userSessionId) {
+    throw createHttpError("Session chain mismatch", 401);
+  }
+
+  if (userSession.revokedAt || userSession.expiresAt <= new Date()) {
+    throw createHttpError("User session not found or inactive", 401);
+  }
+
+  if (authSession.revokedAt && authSession.replacedBySessionId) {
+    const revokedAgeMs = Date.now() - authSession.revokedAt.getTime();
 
     if (revokedAgeMs < ROTATED_TOKEN_GRACE_MS) {
       throw createHttpError("Refresh token recently rotated", 409);
     }
-    await revokeSessionChain(session.replacedBySessionId);
+
+    await revokeAuthSessionChain(authSession.replacedBySessionId);
+    await revokeUserSession(userSession.userSessionId);
     throw createHttpError("Refresh token reuse detected", 401);
   }
 
-  if (session.revokedAt || session.expiresAt <= new Date()) {
+  if (authSession.revokedAt || authSession.expiresAt <= new Date()) {
     throw createHttpError("Session not found or inactive", 401);
   }
 
-  if (session.userId.toString() !== payload.userId) {
-    throw createHttpError("Session user mismatch", 401);
-  }
-
-  if (session.refreshTokenHash !== hashToken(refreshToken)) {
-    await revokeUserSession(payload.sessionId);
+  if (authSession.refreshTokenHash !== hashToken(refreshToken)) {
+    await revokeAuthSessionChain(payload.sessionId);
+    await revokeUserSession(userSession.userSessionId);
     throw createHttpError("Refresh token mismatch", 401);
   }
 
-  return session;
+  return { payload, authSession, userSession };
 };
 
-const revokeSessionChain = async (sessionId) => {
-  let currentSessionId = sessionId;
-
-  while (currentSessionId) {
-    const session = await findSessionById(currentSessionId);
-
-    if (!session) {
-      break;
-    }
-
-    if (!session.revokedAt) {
-      await updateSessionById(currentSessionId, {
-        revokedAt: new Date(),
-      });
-    }
-
-    currentSessionId = session.replacedBySessionId;
+const getUserSessionIdFromAuthSessionId = async (sessionId) => {
+  if (!sessionId) {
+    throw createHttpError("Session id is required", 400);
   }
+
+  const authSession = await findAuthSessionById(sessionId);
+
+  if (!authSession) {
+    throw createHttpError("Session not found", 404);
+  }
+
+  return authSession.userSessionId;
+};
+
+const getUserSessionById = async (userSessionId) => {
+  if (!userSessionId) {
+    throw createHttpError("User session id is required", 400);
+  }
+
+  return findUserSessionById(userSessionId);
+};
+
+const getActiveUserSessionById = async (userSessionId) => {
+  if (!userSessionId) {
+    throw createHttpError("User session id is required", 400);
+  }
+
+  return findActiveUserSessionById(userSessionId);
+};
+
+const getUserSessions = async (userId) => {
+  if (!userId) {
+    throw createHttpError("User id is required", 400);
+  }
+
+  return findUserSessionsByUserId(userId);
 };
 
 export {
+  createAuthSession,
   createUserSession,
+  getUserSessionIdFromAuthSessionId,
+  getActiveUserSessionById,
+  getUserSessionById,
+  getUserSessions,
+  revokeAuthSessionChain,
+  revokeOtherUserSessions,
   revokeUserSession,
-  revokeSessionChain,
-  rotateUserSession,
-  validateSession,
+  rotateAuthSession,
+  touchUserSession,
+  validateAuthSession,
 };

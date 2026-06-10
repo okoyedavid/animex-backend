@@ -49,6 +49,36 @@ const userSchema = new mongoose.Schema(
       minlength: 8,
       select: false,
     },
+    signupUserAgent: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    signupDeviceName: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    signupIpAddress: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    signupCity: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    signupRegion: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    signupCountry: {
+      type: String,
+      trim: true,
+      default: null,
+    },
   },
   {
     timestamps: true,

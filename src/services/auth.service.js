@@ -11,8 +11,6 @@ const createAuthService = ({
   hashService,
   verificationService,
 }) => {
-  const updateUser = async () => {};
-
   const finalizeOAuthLogin = async ({
     provider,
     providerUserId,
@@ -20,6 +18,8 @@ const createAuthService = ({
     emailVerified,
     fallbackName,
     picture,
+    requestMetadata = {},
+    location = {},
   }) => {
     if (!providerEmail || !providerUserId) {
       throw createHttpError(`${provider} account profile is incomplete`, 401);
@@ -55,6 +55,12 @@ const createAuthService = ({
           emailVerifiedAt: new Date(),
           avatar: picture,
           password: null,
+          signupUserAgent: requestMetadata.userAgent ?? null,
+          signupDeviceName: requestMetadata.deviceName ?? null,
+          signupIpAddress: requestMetadata.ipAddress ?? null,
+          signupCity: location.city ?? null,
+          signupRegion: location.region ?? null,
+          signupCountry: location.country ?? null,
         });
       } else if (!user.emailVerifiedAt) {
         user = await userRepository.updateUserById(user.id, {
@@ -83,27 +89,17 @@ const createAuthService = ({
       });
     }
 
-    const sessionId = crypto.randomUUID();
-
-    const accessToken = tokenService.signAccessToken({
-      userId: user.id,
-      sessionId,
-    });
-    const refreshToken = tokenService.signRefreshToken({
-      userId: user.id,
-      sessionId,
-    });
-
-    await sessionService.createUserSession({
-      userId: user.id,
-      sessionId,
-      refreshToken,
-    });
-
     const sanitizedUser = user.toObject();
     delete sanitizedUser.password;
 
-    return { accessToken, refreshToken, user: sanitizedUser };
+    const { accessToken, refreshToken, userSession } =
+      await createLoginSession({
+        user,
+        requestMetadata,
+        location,
+      });
+
+    return { accessToken, refreshToken, user: sanitizedUser, userSession };
   };
 
   const sendNewEmailCode = async ({ userId, newEmail }) => {
@@ -142,6 +138,87 @@ const createAuthService = ({
       throw createHttpError("Provider not linked");
     }
   };
+
+  const mintSessionTokens = ({ userId, userSessionId, authSessionId }) => {
+    const accessToken = tokenService.signAccessToken({
+      userId,
+      userSessionId,
+      sessionId: authSessionId,
+    });
+    const refreshToken = tokenService.signRefreshToken({
+      userId,
+      userSessionId,
+      sessionId: authSessionId,
+    });
+
+    return { accessToken, refreshToken };
+  };
+
+  const createLoginSession = async ({
+    user,
+    requestMetadata = {},
+    location = {},
+  }) => {
+    const userSessionId = crypto.randomUUID();
+    const authSessionId = crypto.randomUUID();
+    const { accessToken, refreshToken } = mintSessionTokens({
+      userId: user.id,
+      userSessionId,
+      authSessionId,
+    });
+
+    const userSession = await sessionService.createUserSession({
+      userId: user.id,
+      userSessionId,
+      currentAuthSessionId: authSessionId,
+      userAgent: requestMetadata.userAgent,
+      deviceName: requestMetadata.deviceName,
+      ipAddress: requestMetadata.ipAddress,
+      location,
+    });
+
+    try {
+      await sessionService.createAuthSession({
+        userId: user.id,
+        userSessionId,
+        sessionId: authSessionId,
+        refreshToken,
+      });
+    } catch (error) {
+      await sessionService.revokeUserSession(userSessionId).catch(() => {});
+      throw error;
+    }
+
+    return { accessToken, refreshToken, userSession };
+  };
+
+  const rotateLoginSession = async ({
+    user,
+    userSession,
+    oldAuthSessionId,
+  }) => {
+    const newAuthSessionId = crypto.randomUUID();
+    const { accessToken, refreshToken } = mintSessionTokens({
+      userId: user.id,
+      userSessionId: userSession.userSessionId,
+      authSessionId: newAuthSessionId,
+    });
+
+    const rotatedSession = await sessionService.rotateAuthSession({
+      oldSessionId: oldAuthSessionId,
+      newSessionId: newAuthSessionId,
+      userId: user.id,
+      userSessionId: userSession.userSessionId,
+      refreshToken,
+    });
+
+    return {
+      accessToken,
+      refreshToken,
+      userSession: rotatedSession.userSession,
+    };
+  };
+
   const confirmEmailChange = async ({ userId, token }) => {
     const { targetEmail } = await verificationService.verifyChangeEmailToken({
       userId,
@@ -173,7 +250,13 @@ const createAuthService = ({
     });
   };
 
-  const registerUser = async ({ name, email, password }) => {
+  const registerUser = async ({
+    name,
+    email,
+    password,
+    requestMetadata = {},
+    location = {},
+  }) => {
     const existingUser = await userRepository.findUserByEmail(email);
     if (existingUser) {
       throw createHttpError("Email already in use", 409);
@@ -185,6 +268,12 @@ const createAuthService = ({
       name,
       email,
       password: hashedPassword,
+      signupUserAgent: requestMetadata.userAgent ?? null,
+      signupDeviceName: requestMetadata.deviceName ?? null,
+      signupIpAddress: requestMetadata.ipAddress ?? null,
+      signupCity: location.city ?? null,
+      signupRegion: location.region ?? null,
+      signupCountry: location.country ?? null,
     });
 
     try {
@@ -208,6 +297,7 @@ const createAuthService = ({
     newPassword,
     userId,
     sessionId,
+    userSessionId,
   }) => {
     // Verify user exists
     const user = await userRepository.findUserByIdWithPassword(userId);
@@ -239,9 +329,6 @@ const createAuthService = ({
       );
     }
 
-    // Revoke current session chain
-    await sessionService.revokeSessionChain(sessionId);
-
     // Update password
     const hashedPassword = await hashService.hashValue(newPassword);
 
@@ -249,32 +336,31 @@ const createAuthService = ({
       password: hashedPassword,
     });
 
-    // Create fresh session
-    const newSessionId = crypto.randomUUID();
+    const resolvedUserSessionId =
+      userSessionId ??
+      (sessionId
+        ? await sessionService.getUserSessionIdFromAuthSessionId(sessionId)
+        : null);
 
-    const accessToken = tokenService.signAccessToken({
-      userId: user.id,
-      sessionId: newSessionId,
-    });
-
-    const refreshToken = tokenService.signRefreshToken({
-      userId: user.id,
-      sessionId: newSessionId,
-    });
-
-    await sessionService.createUserSession({
-      userId: user.id,
-      sessionId: newSessionId,
-      refreshToken,
+    const rotatedSession = await rotateLoginSession({
+      user,
+      userSession: { userSessionId: resolvedUserSessionId },
+      oldAuthSessionId: sessionId,
     });
 
     return {
-      accessToken,
-      refreshToken,
+      accessToken: rotatedSession.accessToken,
+      refreshToken: rotatedSession.refreshToken,
+      userSession: rotatedSession.userSession,
     };
   };
 
-  const loginUser = async ({ email, password }) => {
+  const loginUser = async ({
+    email,
+    password,
+    requestMetadata = {},
+    location = {},
+  }) => {
     const user = await userRepository.findUserByEmailWithPassword(email);
     if (!user) {
       throw createHttpError("Invalid credentials", 401);
@@ -288,27 +374,17 @@ const createAuthService = ({
       throw createHttpError("Invalid credentials", 401);
     }
 
-    const sessionId = crypto.randomUUID();
-
-    const accessToken = tokenService.signAccessToken({
-      userId: user.id,
-      sessionId,
-    });
-    const refreshToken = tokenService.signRefreshToken({
-      userId: user.id,
-      sessionId,
-    });
-
-    await sessionService.createUserSession({
-      userId: user.id,
-      sessionId,
-      refreshToken,
-    });
-
     const sanitizedUser = user.toObject();
     delete sanitizedUser.password;
 
-    return { accessToken, refreshToken, user: sanitizedUser };
+    const { accessToken, refreshToken, userSession } =
+      await createLoginSession({
+        user,
+        requestMetadata,
+        location,
+      });
+
+    return { accessToken, refreshToken, user: sanitizedUser, userSession };
   };
 
   const refreshUserSession = async ({ refreshToken }) => {
@@ -316,33 +392,23 @@ const createAuthService = ({
       throw createHttpError("Refresh token is required", 401);
     }
 
-    const payload = tokenService.verifyRefreshToken(refreshToken);
-    await sessionService.validateSession(refreshToken);
+    const { payload, userSession } = await sessionService.validateAuthSession(
+      refreshToken,
+    );
     const user = await userRepository.findUserById(payload.userId);
 
     if (!user) {
-      await sessionService.revokeUserSession(payload.sessionId);
+      await sessionService.revokeUserSession(userSession.userSessionId);
       throw createHttpError("User not found", 404);
     }
 
-    const newSessionId = crypto.randomUUID();
-    const newAccessToken = tokenService.signAccessToken({
-      userId: user.id,
-      sessionId: newSessionId,
-    });
-    const newRefreshToken = tokenService.signRefreshToken({
-      userId: user.id,
-      sessionId: newSessionId,
+    const rotatedSession = await rotateLoginSession({
+      user,
+      userSession,
+      oldAuthSessionId: payload.sessionId,
     });
 
-    await sessionService.rotateUserSession({
-      oldSessionId: payload.sessionId,
-      newSessionId,
-      userId: user.id,
-      refreshToken: newRefreshToken,
-    });
-
-    return { accessToken: newAccessToken, refreshToken: newRefreshToken };
+    return rotatedSession;
   };
 
   const logoutUser = async ({ refreshToken }) => {
@@ -351,11 +417,22 @@ const createAuthService = ({
     }
 
     const payload = tokenService.verifyRefreshToken(refreshToken);
+    const userSessionId =
+      payload.userSessionId ??
+      (payload.sessionId
+        ? await sessionService.getUserSessionIdFromAuthSessionId(
+            payload.sessionId,
+          )
+        : null);
 
-    await sessionService.revokeUserSession(payload.sessionId);
+    await sessionService.revokeUserSession(userSessionId);
   };
 
-  const loginWithGoogleCode = async ({ code }) => {
+  const loginWithGoogleCode = async ({
+    code,
+    requestMetadata = {},
+    location = {},
+  }) => {
     const tokenPayload = await tokenService.exchangeGoogleCode(code);
     const googleUser = await tokenService.verifyGoogleIdToken(
       tokenPayload.id_token,
@@ -368,10 +445,16 @@ const createAuthService = ({
       emailVerified: googleUser.emailVerified,
       fallbackName: googleUser.name,
       picture: googleUser.picture,
+      requestMetadata,
+      location,
     });
   };
 
-  const loginWithGitHub = async ({ code }) => {
+  const loginWithGitHub = async ({
+    code,
+    requestMetadata = {},
+    location = {},
+  }) => {
     const accessToken = await tokenService.exchangeGitHubCode(code);
     const githubUser = await tokenService.fetchGitHubUser(accessToken);
 
@@ -382,12 +465,52 @@ const createAuthService = ({
       emailVerified: githubUser.emailVerified,
       fallbackName: githubUser.name,
       picture: githubUser.picture,
+      requestMetadata,
+      location,
     });
+  };
+
+  const getLocationFromIp = async (ipAddress) => {
+    if (
+      !ipAddress ||
+      ipAddress === "127.0.0.1" ||
+      ipAddress === "::1" ||
+      ipAddress === "localhost"
+    ) {
+      return {
+        city: null,
+        region: null,
+        country: null,
+      };
+    }
+
+    try {
+      const response = await fetch(`https://ipapi.co/${ipAddress}/json/`);
+
+      if (!response.ok) {
+        throw new Error("IP location lookup failed");
+      }
+
+      const data = await response.json();
+
+      return {
+        city: data.city ?? null,
+        region: data.region ?? null,
+        country: data.country_name ?? null,
+      };
+    } catch (_error) {
+      return {
+        city: null,
+        region: null,
+        country: null,
+      };
+    }
   };
 
   return {
     loginUser,
     confirmEmailChange,
+    getLocationFromIp,
     resendEmail,
     sendNewEmailCode,
     loginWithGoogleCode,

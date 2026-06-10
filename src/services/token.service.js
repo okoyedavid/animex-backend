@@ -18,7 +18,8 @@ const buildTokenPayload = (payload) => {
 
   return {
     userId: payload.userId ?? payload.id ?? payload._id?.toString(),
-    sessionId: payload.sessionId,
+    sessionId: payload.sessionId ?? payload.authSessionId ?? null,
+    userSessionId: payload.userSessionId ?? null,
   };
 };
 

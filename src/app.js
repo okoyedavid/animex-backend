@@ -47,5 +47,4 @@ app.use("/api/auth", authRouter);
 
 app.use(notFound);
 app.use(errorHandler);
-app.set("trust proxy", 1);
 export { app };

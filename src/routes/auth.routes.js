@@ -14,6 +14,9 @@ import {
   updateUser,
   verifyEmailChange,
   getProviders,
+  getMySessions,
+  revokeOtherSessions,
+  revokeSession,
   verifyEmail,
   changeEmail,
   resetPassword,
@@ -24,6 +27,8 @@ import { validate } from "../middleware/validate.middleware.js";
 import {
   loginSchema,
   logoutSchema,
+  revokeOtherSessionsSchema,
+  revokeSessionSchema,
   refreshSchema,
   changeEmailSchema,
   registerSchema,
@@ -67,6 +72,19 @@ authRouter.post(
 
 authRouter.post("/logout", validate(logoutSchema), logout);
 authRouter.get("/me", protect, getMe);
+authRouter.get("/me/sessions", protect, getMySessions);
+authRouter.delete(
+  "/me/sessions/others",
+  protect,
+  validate(revokeOtherSessionsSchema),
+  revokeOtherSessions,
+);
+authRouter.delete(
+  "/me/sessions/:userSessionId",
+  protect,
+  validate(revokeSessionSchema),
+  revokeSession,
+);
 authRouter.patch(
   "/me",
   protect,

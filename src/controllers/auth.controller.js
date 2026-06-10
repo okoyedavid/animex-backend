@@ -21,6 +21,7 @@ import {
   uploadToCloudinary,
   validateImageBuffer,
 } from "../utils/cloudinary.js";
+import { getRequestMetadata } from "../utils/request-metadata.js";
 
 const verificationService = createVerificationService({
   verificationTokenRepository,
@@ -38,33 +39,47 @@ const authService = createAuthService({
   verificationService,
 });
 
+const getRequestContext = async (req) => {
+  const requestMetadata = getRequestMetadata(req);
+  const location = await authService.getLocationFromIp(
+    requestMetadata.ipAddress,
+  );
+
+  return {
+    requestMetadata,
+    location,
+  };
+};
+
 const login = asyncHandler(async (req, res) => {
-  const userAgent = req.headers["user-agent"];
-
-  const ipAddress =
-    req.headers["x-forwarded-for"]?.split(",")[0] || req.socket.remoteAddress;
-
-  console.log(userAgent, ipAddress);
+  const { requestMetadata, location } = await getRequestContext(req);
   const { email, password } = req.validatedBody;
-  const { user, accessToken, refreshToken } = await authService.loginUser({
-    email,
-    password,
-  });
+  const { user, accessToken, refreshToken, userSession } =
+    await authService.loginUser({
+      email,
+      password,
+      requestMetadata,
+      location,
+    });
 
   setAuthCookies(res, { accessToken, refreshToken });
 
   return res.status(200).json({
     message: "Login successful",
     user,
+    userSession,
   });
 });
 
 const register = asyncHandler(async (req, res) => {
+  const { requestMetadata, location } = await getRequestContext(req);
   const { name, email, password } = req.validatedBody;
   const { user } = await authService.registerUser({
     name,
     email,
     password,
+    requestMetadata,
+    location,
   });
 
   return res.status(201).json({
@@ -106,6 +121,7 @@ const verifyEmail = asyncHandler(async (req, res) => {
     user: verifiedUser,
   });
 });
+
 const changeEmail = asyncHandler(async (req, res) => {
   const { newEmail } = req.validatedBody;
   await authService.sendNewEmailCode({
@@ -129,10 +145,13 @@ const resendEmail = asyncHandler(async (req, res) => {
 
 const refresh = asyncHandler(async (req, res) => {
   const refreshToken = req.cookies?.refreshToken;
+  const { requestMetadata, location } = await getRequestContext(req);
 
-  const { accessToken, refreshToken: newRefreshToken } =
+  const { accessToken, refreshToken: newRefreshToken, userSession } =
     await authService.refreshUserSession({
       refreshToken,
+      requestMetadata,
+      location,
     });
 
   setAuthCookies(res, {
@@ -142,6 +161,7 @@ const refresh = asyncHandler(async (req, res) => {
 
   return res.status(200).json({
     message: "Session refreshed successfully",
+    userSession,
   });
 });
 
@@ -164,6 +184,62 @@ const getMe = asyncHandler(async (req, res) => {
 
   return res.status(200).json({
     user,
+  });
+});
+
+const getMySessions = asyncHandler(async (req, res) => {
+  const requestMetadata = getRequestMetadata(req);
+  const sessions = await sessionService.getUserSessions(req.user.id);
+  const currentSessionId = req.user.userSessionId ?? null;
+  const currentIpAddress = requestMetadata.ipAddress;
+
+  const formattedSessions = sessions.map((session) => {
+    const sessionData = session.toJSON();
+
+    return {
+      ...sessionData,
+      isCurrentSession: sessionData.userSessionId === currentSessionId,
+      isCurrentIpMatch: currentIpAddress
+        ? sessionData.ipAddress === currentIpAddress
+        : false,
+    };
+  });
+
+  return res.status(200).json({
+    currentIpAddress,
+    message: "session retrieved successfully",
+    data: formattedSessions,
+    sessions: formattedSessions,
+  });
+});
+
+const revokeSession = asyncHandler(async (req, res) => {
+  const { userSessionId } = req.validatedParams;
+  const session = await sessionService.getUserSessionById(userSessionId);
+
+  if (!session || session.userId.toString() !== req.user.id) {
+    return res.status(404).json({
+      message: "Session not found",
+    });
+  }
+
+  const revokedSession = await sessionService.revokeUserSession(userSessionId);
+
+  return res.status(200).json({
+    message: "Session revoked successfully",
+    userSession: revokedSession,
+  });
+});
+
+const revokeOtherSessions = asyncHandler(async (req, res) => {
+  const result = await sessionService.revokeOtherUserSessions({
+    userId: req.user.id,
+    currentUserSessionId: req.user.userSessionId,
+  });
+
+  return res.status(200).json({
+    message: "Other sessions revoked successfully",
+    ...result,
   });
 });
 
@@ -260,9 +336,12 @@ const loginWithGoogleCallback = asyncHandler(async (req, res) => {
   }
 
   try {
+    const { requestMetadata, location } = await getRequestContext(req);
     const { accessToken, refreshToken } = await authService.loginWithGoogleCode(
       {
         code,
+        requestMetadata,
+        location,
       },
     );
 
@@ -321,8 +400,11 @@ const loginWithGitHub = asyncHandler(async (req, res) => {
   }
 
   try {
+    const { requestMetadata, location } = await getRequestContext(req);
     const { accessToken, refreshToken } = await authService.loginWithGitHub({
       code,
+      requestMetadata,
+      location,
     });
 
     setAuthCookies(res, { accessToken, refreshToken });
@@ -364,24 +446,31 @@ const updateUser = asyncHandler(async (req, res) => {
 
 const resetPassword = asyncHandler(async (req, res) => {
   const sessionId = req.user?.sessionId;
+  const userSessionId = req.user?.userSessionId;
 
   const { password, newPassword } = req.validatedBody;
+  const { requestMetadata, location } = await getRequestContext(req);
 
-  console.log("got here", sessionId);
-
-  const { accessToken, refreshToken } = await authService.resetPassword({
-    password,
-    newPassword,
-    sessionId,
-    userId: req.user.id,
-  });
+  const { accessToken, refreshToken, userSession } =
+    await authService.resetPassword({
+      password,
+      newPassword,
+      sessionId,
+      userSessionId,
+      userId: req.user.id,
+      requestMetadata,
+      location,
+    });
 
   setAuthCookies(res, {
     accessToken,
     refreshToken,
   });
 
-  res.status(200).json({ message: "Password updated succesfully!" });
+  res.status(200).json({
+    message: "Password updated succesfully!",
+    userSession,
+  });
 });
 
 export {
@@ -398,6 +487,9 @@ export {
   loginWithGoogleCallback,
   resendEmail,
   getProviders,
+  getMySessions,
+  revokeSession,
+  revokeOtherSessions,
   changeEmail,
   verifyEmailChange,
   loginWithGitHub,
