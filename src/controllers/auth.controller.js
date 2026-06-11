@@ -22,6 +22,7 @@ import {
   validateImageBuffer,
 } from "../utils/cloudinary.js";
 import { getRequestMetadata } from "../utils/request-metadata.js";
+import { recordSecurityEvent } from "../services/security-event.service.js";
 
 const verificationService = createVerificationService({
   verificationTokenRepository,
@@ -51,18 +52,73 @@ const getRequestContext = async (req) => {
   };
 };
 
+const recordEventSafely = async (payload) => {
+  try {
+    await recordSecurityEvent(payload);
+  } catch (error) {
+    console.error("Failed to write security audit event", error);
+  }
+};
+
+const maskEmail = (email) => {
+  if (!email || !email.includes("@")) {
+    return null;
+  }
+
+  const [localPart, domain] = email.split("@");
+  return `${localPart.slice(0, 1)}***@${domain}`;
+};
+
 const login = asyncHandler(async (req, res) => {
   const { requestMetadata, location } = await getRequestContext(req);
   const { email, password } = req.validatedBody;
-  const { user, accessToken, refreshToken, userSession } =
-    await authService.loginUser({
+  let result;
+
+  try {
+    result = await authService.loginUser({
       email,
       password,
       requestMetadata,
       location,
     });
+  } catch (error) {
+    const attemptedUser = await userRepository
+      .findUserByEmail(email)
+      .catch(() => null);
+
+    await recordEventSafely({
+      eventType: "auth.login.failed",
+      category: "authentication",
+      outcome: "failure",
+      severity: "warning",
+      userId: attemptedUser?.id ?? null,
+      email,
+      requestMetadata,
+      location,
+      reason: error.statusCode === 401 ? "invalid_credentials" : "login_failed",
+    });
+    throw error;
+  }
+
+  const { user, accessToken, refreshToken, userSession } = result;
 
   setAuthCookies(res, { accessToken, refreshToken });
+
+  await recordEventSafely({
+    eventType: "auth.login.succeeded",
+    category: "authentication",
+    outcome: "success",
+    userId: user.id,
+    email,
+    userSessionId: userSession.userSessionId,
+    authSessionId: userSession.currentAuthSessionId,
+    requestMetadata,
+    location,
+    notification: {
+      title: "New login detected",
+      message: `A login was detected from ${requestMetadata.deviceName ?? "an unknown device"}.`,
+    },
+  });
 
   return res.status(200).json({
     message: "Login successful",
@@ -82,6 +138,16 @@ const register = asyncHandler(async (req, res) => {
     location,
   });
 
+  await recordEventSafely({
+    eventType: "account.email_verification.requested",
+    category: "account",
+    outcome: "success",
+    userId: user.id,
+    email,
+    requestMetadata,
+    location,
+  });
+
   return res.status(201).json({
     message: "User registered successfully. Check your email for the OTP.",
     user,
@@ -90,9 +156,48 @@ const register = asyncHandler(async (req, res) => {
 
 const verifyEmailChange = asyncHandler(async (req, res) => {
   const { otp } = req.validatedBody;
-  const updatedUser = await authService.confirmEmailChange({
+  const previousUser = await userRepository.findUserById(req.user.id);
+  let updatedUser;
+
+  try {
+    updatedUser = await authService.confirmEmailChange({
+      userId: req.user.id,
+      token: otp,
+    });
+  } catch (error) {
+    await recordEventSafely({
+      eventType: "account.email_change.failed",
+      category: "account",
+      outcome: "failure",
+      severity: "warning",
+      userId: req.user.id,
+      userSessionId: req.user.userSessionId,
+      authSessionId: req.user.sessionId,
+      requestMetadata: getRequestMetadata(req),
+      reason: "invalid_or_expired_verification_code",
+    });
+    throw error;
+  }
+
+  await recordEventSafely({
+    eventType: "account.email_change.succeeded",
+    category: "account",
+    outcome: "success",
     userId: req.user.id,
-    token: otp,
+    email: updatedUser.email,
+    userSessionId: req.user.userSessionId,
+    authSessionId: req.user.sessionId,
+    requestMetadata: getRequestMetadata(req),
+    changes: {
+      fields: ["email"],
+      before: { emailMasked: maskEmail(previousUser?.email) },
+      after: { emailMasked: maskEmail(updatedUser.email) },
+    },
+    notification: {
+      title: "Email address changed",
+      message: "Your account email address was changed.",
+      severity: "warning",
+    },
   });
 
   return res.status(200).json({
@@ -106,14 +211,48 @@ const verifyEmail = asyncHandler(async (req, res) => {
   const user = await userRepository.findUserByEmail(email);
 
   if (!user) {
+    await recordEventSafely({
+      eventType: "account.email_verification.failed",
+      category: "account",
+      outcome: "failure",
+      severity: "warning",
+      email,
+      requestMetadata: getRequestMetadata(req),
+      reason: "invalid_or_expired_verification_code",
+    });
     const error = new Error("User not found");
     error.statusCode = 404;
     throw error;
   }
 
-  const verifiedUser = await verificationService.verifyUserToken({
+  let verifiedUser;
+
+  try {
+    verifiedUser = await verificationService.verifyUserToken({
+      userId: user.id,
+      token: otp,
+    });
+  } catch (error) {
+    await recordEventSafely({
+      eventType: "account.email_verification.failed",
+      category: "account",
+      outcome: "failure",
+      severity: "warning",
+      userId: user.id,
+      email,
+      requestMetadata: getRequestMetadata(req),
+      reason: "invalid_or_expired_verification_code",
+    });
+    throw error;
+  }
+
+  await recordEventSafely({
+    eventType: "account.email_verification.succeeded",
+    category: "account",
+    outcome: "success",
     userId: user.id,
-    token: otp,
+    email,
+    requestMetadata: getRequestMetadata(req),
   });
 
   return res.status(200).json({
@@ -129,6 +268,17 @@ const changeEmail = asyncHandler(async (req, res) => {
     newEmail,
   });
 
+  await recordEventSafely({
+    eventType: "account.email_change.requested",
+    category: "account",
+    outcome: "success",
+    userId: req.user.id,
+    email: newEmail,
+    userSessionId: req.user.userSessionId,
+    authSessionId: req.user.sessionId,
+    requestMetadata: getRequestMetadata(req),
+  });
+
   return res.status(201).json({
     message: "OTP sent successfully. Check your new email for the OTP.",
   });
@@ -137,6 +287,16 @@ const changeEmail = asyncHandler(async (req, res) => {
 const resendEmail = asyncHandler(async (req, res) => {
   const { email } = req.validatedBody;
   await authService.resendEmail({ email });
+
+  const user = await userRepository.findUserByEmail(email);
+  await recordEventSafely({
+    eventType: "account.email_verification.requested",
+    category: "account",
+    outcome: "success",
+    userId: user?.id ?? null,
+    email,
+    requestMetadata: getRequestMetadata(req),
+  });
 
   return res
     .status(201)
@@ -147,12 +307,15 @@ const refresh = asyncHandler(async (req, res) => {
   const refreshToken = req.cookies?.refreshToken;
   const { requestMetadata, location } = await getRequestContext(req);
 
-  const { accessToken, refreshToken: newRefreshToken, userSession } =
-    await authService.refreshUserSession({
-      refreshToken,
-      requestMetadata,
-      location,
-    });
+  const {
+    accessToken,
+    refreshToken: newRefreshToken,
+    userSession,
+  } = await authService.refreshUserSession({
+    refreshToken,
+    requestMetadata,
+    location,
+  });
 
   setAuthCookies(res, {
     accessToken,
@@ -167,12 +330,30 @@ const refresh = asyncHandler(async (req, res) => {
 
 const logout = asyncHandler(async (req, res) => {
   const refreshToken = req.cookies?.refreshToken;
+  let payload = null;
 
   if (refreshToken) {
+    try {
+      payload = tokenService.verifyRefreshToken(refreshToken);
+    } catch (_error) {
+      payload = null;
+    }
     await authService.logoutUser({ refreshToken });
   }
 
   clearAuthCookies(res);
+
+  if (payload?.userId) {
+    await recordEventSafely({
+      eventType: "auth.logout",
+      category: "authentication",
+      outcome: "success",
+      userId: payload.userId,
+      userSessionId: payload.userSessionId,
+      authSessionId: payload.sessionId,
+      requestMetadata: getRequestMetadata(req),
+    });
+  }
 
   return res.status(200).json({
     message: "Logout successful",
@@ -225,6 +406,22 @@ const revokeSession = asyncHandler(async (req, res) => {
 
   const revokedSession = await sessionService.revokeUserSession(userSessionId);
 
+  await recordEventSafely({
+    eventType: "auth.session.revoked",
+    category: "session",
+    outcome: "success",
+    severity: "warning",
+    userId: req.user.id,
+    userSessionId,
+    authSessionId: req.user.sessionId,
+    requestMetadata: getRequestMetadata(req),
+    notification: {
+      title: "Session revoked",
+      message: "A login session was revoked from your account.",
+      severity: "warning",
+    },
+  });
+
   return res.status(200).json({
     message: "Session revoked successfully",
     userSession: revokedSession,
@@ -235,6 +432,23 @@ const revokeOtherSessions = asyncHandler(async (req, res) => {
   const result = await sessionService.revokeOtherUserSessions({
     userId: req.user.id,
     currentUserSessionId: req.user.userSessionId,
+  });
+
+  await recordEventSafely({
+    eventType: "auth.sessions.revoked_all_others",
+    category: "session",
+    outcome: "success",
+    severity: "warning",
+    userId: req.user.id,
+    userSessionId: req.user.userSessionId,
+    authSessionId: req.user.sessionId,
+    requestMetadata: getRequestMetadata(req),
+    metadata: { revokedCount: result.revokedCount },
+    notification: {
+      title: "Other sessions revoked",
+      message: `${result.revokedCount} other login sessions were revoked.`,
+      severity: "warning",
+    },
   });
 
   return res.status(200).json({
@@ -451,8 +665,10 @@ const resetPassword = asyncHandler(async (req, res) => {
   const { password, newPassword } = req.validatedBody;
   const { requestMetadata, location } = await getRequestContext(req);
 
-  const { accessToken, refreshToken, userSession } =
-    await authService.resetPassword({
+  let result;
+
+  try {
+    result = await authService.resetPassword({
       password,
       newPassword,
       sessionId,
@@ -461,10 +677,44 @@ const resetPassword = asyncHandler(async (req, res) => {
       requestMetadata,
       location,
     });
+  } catch (error) {
+    await recordEventSafely({
+      eventType: "account.password_change.failed",
+      category: "account",
+      outcome: "failure",
+      severity: "warning",
+      userId: req.user.id,
+      userSessionId,
+      authSessionId: sessionId,
+      requestMetadata,
+      location,
+      reason: error.statusCode === 401 ? "invalid_current_password" : "password_change_failed",
+    });
+    throw error;
+  }
+
+  const { accessToken, refreshToken, userSession } = result;
 
   setAuthCookies(res, {
     accessToken,
     refreshToken,
+  });
+
+  await recordEventSafely({
+    eventType: "account.password_change.succeeded",
+    category: "account",
+    outcome: "success",
+    severity: "warning",
+    userId: req.user.id,
+    userSessionId: userSession.userSessionId,
+    authSessionId: userSession.currentAuthSessionId,
+    requestMetadata,
+    location,
+    notification: {
+      title: "Password changed",
+      message: "Your account password was changed successfully.",
+      severity: "warning",
+    },
   });
 
   res.status(200).json({

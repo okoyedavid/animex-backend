@@ -54,6 +54,7 @@ const getRequestMetadata = (req) => {
   );
 
   return {
+    requestId: req.id ?? null,
     ipAddress,
     userAgent,
     deviceName: getDeviceName(userAgent),

@@ -1,3 +1,5 @@
+import mongoose from "mongoose";
+
 import {
   createUserSession as createUserSessionRecord,
   findActiveUserSessionById,
@@ -23,6 +25,22 @@ const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const buildExpiresAt = (expiresAt = new Date(Date.now() + DEFAULT_SESSION_TTL_MS)) =>
   expiresAt;
 
+const withTransaction = async (work) => {
+  const mongoSession = await mongoose.startSession();
+
+  try {
+    let result;
+
+    await mongoSession.withTransaction(async () => {
+      result = await work(mongoSession);
+    });
+
+    return result;
+  } finally {
+    await mongoSession.endSession();
+  }
+};
+
 const createUserSession = async ({
   userId,
   userSessionId,
@@ -32,23 +50,27 @@ const createUserSession = async ({
   ipAddress = null,
   location = {},
   expiresAt = buildExpiresAt(),
+  mongoSession = null,
 }) => {
   if (!userId || !userSessionId) {
     throw createHttpError("User id and user session id are required", 400);
   }
 
-  return createUserSessionRecord({
-    userId,
-    userSessionId,
-    currentAuthSessionId,
-    userAgent,
-    deviceName,
-    ipAddress,
-    city: location.city ?? null,
-    region: location.region ?? null,
-    country: location.country ?? null,
-    expiresAt,
-  });
+  return createUserSessionRecord(
+    {
+      userId,
+      userSessionId,
+      currentAuthSessionId,
+      userAgent,
+      deviceName,
+      ipAddress,
+      city: location.city ?? null,
+      region: location.region ?? null,
+      country: location.country ?? null,
+      expiresAt,
+    },
+    mongoSession ? { session: mongoSession } : {},
+  );
 };
 
 const createAuthSession = async ({
@@ -57,6 +79,7 @@ const createAuthSession = async ({
   sessionId,
   refreshToken,
   expiresAt = buildExpiresAt(),
+  mongoSession = null,
 }) => {
   if (!userId || !userSessionId || !sessionId || !refreshToken) {
     throw createHttpError(
@@ -65,29 +88,73 @@ const createAuthSession = async ({
     );
   }
 
-  return createAuthSessionRecord({
-    userId,
-    userSessionId,
-    sessionId,
-    refreshTokenHash: hashToken(refreshToken),
-    expiresAt,
-  });
+  return createAuthSessionRecord(
+    {
+      userId,
+      userSessionId,
+      sessionId,
+      refreshTokenHash: hashToken(refreshToken),
+      expiresAt,
+    },
+    mongoSession ? { session: mongoSession } : {},
+  );
 };
+
+const createLoginSessionAtomically = async ({
+  userId,
+  userSessionId,
+  authSessionId,
+  refreshToken,
+  userAgent = null,
+  deviceName = null,
+  ipAddress = null,
+  location = {},
+  expiresAt = buildExpiresAt(),
+}) =>
+  withTransaction(async (mongoSession) => {
+    const userSession = await createUserSession({
+      userId,
+      userSessionId,
+      currentAuthSessionId: authSessionId,
+      userAgent,
+      deviceName,
+      ipAddress,
+      location,
+      expiresAt,
+      mongoSession,
+    });
+
+    const authSession = await createAuthSession({
+      userId,
+      userSessionId,
+      sessionId: authSessionId,
+      refreshToken,
+      expiresAt,
+      mongoSession,
+    });
+
+    return { userSession, authSession };
+  });
 
 const touchUserSession = async ({
   userSessionId,
   authSessionId = null,
   expiresAt = buildExpiresAt(),
+  mongoSession = null,
 }) => {
   if (!userSessionId) {
     throw createHttpError("User session id is required", 400);
   }
 
-  return updateUserSessionById(userSessionId, {
-    currentAuthSessionId: authSessionId,
-    lastSeenAt: new Date(),
-    expiresAt,
-  });
+  return updateUserSessionById(
+    userSessionId,
+    {
+      currentAuthSessionId: authSessionId,
+      lastSeenAt: new Date(),
+      expiresAt,
+    },
+    mongoSession ? { session: mongoSession } : {},
+  );
 };
 
 const rotateAuthSession = async ({
@@ -97,6 +164,7 @@ const rotateAuthSession = async ({
   userSessionId,
   refreshToken,
   expiresAt = buildExpiresAt(),
+  mongoSession = null,
 }) => {
   if (
     !oldSessionId ||
@@ -111,65 +179,201 @@ const rotateAuthSession = async ({
     );
   }
 
-  const newAuthSession = await createAuthSessionRecord({
-    userId,
-    userSessionId,
-    sessionId: newSessionId,
-    refreshTokenHash: hashToken(refreshToken),
-    expiresAt,
-  });
+  const newAuthSession = await createAuthSessionRecord(
+    {
+      userId,
+      userSessionId,
+      sessionId: newSessionId,
+      refreshTokenHash: hashToken(refreshToken),
+      expiresAt,
+    },
+    mongoSession ? { session: mongoSession } : {},
+  );
 
-  await updateAuthSessionById(oldSessionId, {
-    revokedAt: new Date(),
-    replacedBySessionId: newSessionId,
-    lastSeenAt: new Date(),
-  });
+  await updateAuthSessionById(
+    oldSessionId,
+    {
+      revokedAt: new Date(),
+      replacedBySessionId: newSessionId,
+      lastSeenAt: new Date(),
+    },
+    mongoSession ? { session: mongoSession } : {},
+  );
 
   const userSession = await touchUserSession({
     userSessionId,
     authSessionId: newSessionId,
     expiresAt,
+    mongoSession,
   });
 
   return { authSession: newAuthSession, userSession };
 };
 
-const revokeAuthSessionChain = async (sessionId) => {
+const rotateAuthSessionAtomically = async ({
+  refreshToken,
+  newRefreshToken,
+  userId,
+  userSessionId,
+  oldSessionId,
+  newSessionId,
+  expiresAt = buildExpiresAt(),
+}) =>
+  withTransaction(async (mongoSession) => {
+    if (
+      !refreshToken ||
+      !newRefreshToken ||
+      !userId ||
+      !userSessionId ||
+      !oldSessionId ||
+      !newSessionId
+    ) {
+      throw createHttpError(
+        "Refresh token, new refresh token, user id, user session id, old session id, and new session id are required",
+        400,
+      );
+    }
+
+    const payload = verifyRefreshToken(refreshToken);
+    const authSession = await findAuthSessionById(oldSessionId, {
+      session: mongoSession,
+    });
+
+    if (!authSession) {
+      throw createHttpError("Session not found", 401);
+    }
+
+    const userSession = await findUserSessionById(userSessionId, {
+      session: mongoSession,
+    });
+
+    if (!userSession) {
+      throw createHttpError("User session not found", 401);
+    }
+
+    if (userSession.userId.toString() !== payload.userId) {
+      throw createHttpError("Session user mismatch", 401);
+    }
+
+    if (authSession.userSessionId !== userSession.userSessionId) {
+      throw createHttpError("Session chain mismatch", 401);
+    }
+
+    if (userSession.revokedAt || userSession.expiresAt <= new Date()) {
+      throw createHttpError("User session not found or inactive", 401);
+    }
+
+    if (authSession.revokedAt && authSession.replacedBySessionId) {
+      const revokedAgeMs = Date.now() - authSession.revokedAt.getTime();
+
+      if (revokedAgeMs < ROTATED_TOKEN_GRACE_MS) {
+        throw createHttpError("Refresh token recently rotated", 409);
+      }
+
+      await revokeAuthSessionChain(authSession.replacedBySessionId, mongoSession);
+      await revokeUserSession(userSession.userSessionId, mongoSession);
+      throw createHttpError("Refresh token reuse detected", 401);
+    }
+
+    if (authSession.revokedAt || authSession.expiresAt <= new Date()) {
+      throw createHttpError("Session not found or inactive", 401);
+    }
+
+    if (authSession.refreshTokenHash !== hashToken(refreshToken)) {
+      await revokeAuthSessionChain(oldSessionId, mongoSession);
+      await revokeUserSession(userSession.userSessionId, mongoSession);
+      throw createHttpError("Refresh token mismatch", 401);
+    }
+
+    const newAuthSession = await createAuthSessionRecord(
+      {
+        userId,
+        userSessionId,
+        sessionId: newSessionId,
+        refreshTokenHash: hashToken(newRefreshToken),
+        expiresAt,
+      },
+      { session: mongoSession },
+    );
+
+    await updateAuthSessionById(
+      oldSessionId,
+      {
+        revokedAt: new Date(),
+        replacedBySessionId: newSessionId,
+        lastSeenAt: new Date(),
+      },
+      { session: mongoSession },
+    );
+
+    const updatedUserSession = await touchUserSession({
+      userSessionId,
+      authSessionId: newSessionId,
+      expiresAt,
+      mongoSession,
+    });
+
+    return {
+      payload,
+      authSession: newAuthSession,
+      userSession: updatedUserSession,
+    };
+  });
+
+const revokeAuthSessionChain = async (sessionId, mongoSession = null) => {
   let currentSessionId = sessionId;
 
   while (currentSessionId) {
-    const authSession = await findAuthSessionById(currentSessionId);
+    const authSession = await findAuthSessionById(
+      currentSessionId,
+      mongoSession ? { session: mongoSession } : {},
+    );
 
     if (!authSession) {
       break;
     }
 
     if (!authSession.revokedAt) {
-      await updateAuthSessionById(currentSessionId, {
-        revokedAt: new Date(),
-      });
+      await updateAuthSessionById(
+        currentSessionId,
+        {
+          revokedAt: new Date(),
+        },
+        mongoSession ? { session: mongoSession } : {},
+      );
     }
 
     currentSessionId = authSession.replacedBySessionId;
   }
 };
 
-const revokeUserSession = async (userSessionId) => {
+const revokeUserSession = async (userSessionId, mongoSession = null) => {
   if (!userSessionId) {
     throw createHttpError("User session id is required", 400);
   }
 
-  const userSession = await updateUserSessionById(userSessionId, {
-    revokedAt: new Date(),
-    currentAuthSessionId: null,
-  });
+  const userSession = await updateUserSessionById(
+    userSessionId,
+    {
+      revokedAt: new Date(),
+      currentAuthSessionId: null,
+    },
+    mongoSession ? { session: mongoSession } : {},
+  );
 
-  await revokeAuthSessionsByUserSessionId(userSessionId);
+  await revokeAuthSessionsByUserSessionId(
+    userSessionId,
+    mongoSession ? { session: mongoSession } : {},
+  );
 
   return userSession;
 };
 
-const revokeOtherUserSessions = async ({ userId, currentUserSessionId }) => {
+const revokeOtherUserSessions = async ({
+  userId,
+  currentUserSessionId,
+  mongoSession = null,
+}) => {
   if (!userId || !currentUserSessionId) {
     throw createHttpError(
       "User id and current user session id are required",
@@ -177,16 +381,26 @@ const revokeOtherUserSessions = async ({ userId, currentUserSessionId }) => {
     );
   }
 
-  const sessions = await findUserSessionsByUserId(userId);
+  const sessions = await findUserSessionsByUserId(
+    userId,
+    mongoSession ? { session: mongoSession } : {},
+  );
   const sessionsToRevoke = sessions.filter(
     (session) =>
       session.userSessionId !== currentUserSessionId && session.revokedAt === null,
   );
 
-  await revokeUserSessionsByUserId(userId, currentUserSessionId);
+  await revokeUserSessionsByUserId(
+    userId,
+    currentUserSessionId,
+    mongoSession ? { session: mongoSession } : {},
+  );
 
   for (const session of sessionsToRevoke) {
-    await revokeAuthSessionsByUserSessionId(session.userSessionId);
+    await revokeAuthSessionsByUserSessionId(
+      session.userSessionId,
+      mongoSession ? { session: mongoSession } : {},
+    );
   }
 
   return {
@@ -290,6 +504,7 @@ const getUserSessions = async (userId) => {
 
 export {
   createAuthSession,
+  createLoginSessionAtomically,
   createUserSession,
   getUserSessionIdFromAuthSessionId,
   getActiveUserSessionById,
@@ -299,6 +514,7 @@ export {
   revokeOtherUserSessions,
   revokeUserSession,
   rotateAuthSession,
+  rotateAuthSessionAtomically,
   touchUserSession,
   validateAuthSession,
 };

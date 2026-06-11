@@ -1,19 +1,23 @@
 import { UserSession } from "../models/user-session.model.js";
 
-const createUserSession = (payload) => UserSession.create(payload);
+const createUserSession = (payload, options = {}) =>
+  UserSession.create([payload], options).then(([doc]) => doc);
 
-const findUserSessionById = (userSessionId) =>
-  UserSession.findOne({ userSessionId });
+const findUserSessionById = (userSessionId, options = {}) =>
+  UserSession.findOne({ userSessionId }, null, options);
 
-const findActiveUserSessionById = (userSessionId) =>
+const findActiveUserSessionById = (userSessionId, options = {}) =>
   UserSession.findOne({
     userSessionId,
     revokedAt: null,
     expiresAt: { $gt: new Date() },
-  });
+  }, null, options);
 
-const findUserSessionsByUserId = (userId) =>
-  UserSession.find({ userId }).sort({ lastSeenAt: -1, createdAt: -1 });
+const findUserSessionsByUserId = (userId, options = {}) =>
+  UserSession.find({ userId }, null, options).sort({
+    lastSeenAt: -1,
+    createdAt: -1,
+  });
 
 const updateUserSessionById = (userSessionId, payload, options = {}) =>
   UserSession.findOneAndUpdate({ userSessionId }, payload, {
@@ -21,7 +25,11 @@ const updateUserSessionById = (userSessionId, payload, options = {}) =>
     ...options,
   });
 
-const revokeUserSessionsByUserId = (userId, excludeUserSessionId = null) => {
+const revokeUserSessionsByUserId = (
+  userId,
+  excludeUserSessionId = null,
+  options = {},
+) => {
   const filter = {
     userId,
     revokedAt: null,
@@ -31,10 +39,14 @@ const revokeUserSessionsByUserId = (userId, excludeUserSessionId = null) => {
     filter.userSessionId = { $ne: excludeUserSessionId };
   }
 
-  return UserSession.updateMany(filter, {
-    revokedAt: new Date(),
-    currentAuthSessionId: null,
-  });
+  return UserSession.updateMany(
+    filter,
+    {
+      revokedAt: new Date(),
+      currentAuthSessionId: null,
+    },
+    options,
+  );
 };
 
 export {

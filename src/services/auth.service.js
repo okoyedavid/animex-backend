@@ -167,27 +167,16 @@ const createAuthService = ({
       authSessionId,
     });
 
-    const userSession = await sessionService.createUserSession({
+    const { userSession } = await sessionService.createLoginSessionAtomically({
       userId: user.id,
       userSessionId,
-      currentAuthSessionId: authSessionId,
+      authSessionId,
+      refreshToken,
       userAgent: requestMetadata.userAgent,
       deviceName: requestMetadata.deviceName,
       ipAddress: requestMetadata.ipAddress,
       location,
     });
-
-    try {
-      await sessionService.createAuthSession({
-        userId: user.id,
-        userSessionId,
-        sessionId: authSessionId,
-        refreshToken,
-      });
-    } catch (error) {
-      await sessionService.revokeUserSession(userSessionId).catch(() => {});
-      throw error;
-    }
 
     return { accessToken, refreshToken, userSession };
   };
@@ -196,25 +185,27 @@ const createAuthService = ({
     user,
     userSession,
     oldAuthSessionId,
+    oldRefreshToken,
   }) => {
     const newAuthSessionId = crypto.randomUUID();
-    const { accessToken, refreshToken } = mintSessionTokens({
+    const { accessToken, refreshToken: newRefreshToken } = mintSessionTokens({
       userId: user.id,
       userSessionId: userSession.userSessionId,
       authSessionId: newAuthSessionId,
     });
 
-    const rotatedSession = await sessionService.rotateAuthSession({
+    const rotatedSession = await sessionService.rotateAuthSessionAtomically({
+      refreshToken: oldRefreshToken,
+      newRefreshToken,
       oldSessionId: oldAuthSessionId,
       newSessionId: newAuthSessionId,
       userId: user.id,
       userSessionId: userSession.userSessionId,
-      refreshToken,
     });
 
     return {
       accessToken,
-      refreshToken,
+      refreshToken: newRefreshToken,
       userSession: rotatedSession.userSession,
     };
   };
@@ -298,6 +289,8 @@ const createAuthService = ({
     userId,
     sessionId,
     userSessionId,
+    requestMetadata = {},
+    location = {},
   }) => {
     // Verify user exists
     const user = await userRepository.findUserByIdWithPassword(userId);
@@ -329,6 +322,14 @@ const createAuthService = ({
       );
     }
 
+    const resolvedUserSessionId =
+      userSessionId ??
+      (sessionId
+        ? await sessionService.getUserSessionIdFromAuthSessionId(sessionId)
+        : null);
+
+    await sessionService.revokeUserSession(resolvedUserSessionId);
+
     // Update password
     const hashedPassword = await hashService.hashValue(newPassword);
 
@@ -336,16 +337,10 @@ const createAuthService = ({
       password: hashedPassword,
     });
 
-    const resolvedUserSessionId =
-      userSessionId ??
-      (sessionId
-        ? await sessionService.getUserSessionIdFromAuthSessionId(sessionId)
-        : null);
-
-    const rotatedSession = await rotateLoginSession({
+    const rotatedSession = await createLoginSession({
       user,
-      userSession: { userSessionId: resolvedUserSessionId },
-      oldAuthSessionId: sessionId,
+      requestMetadata,
+      location,
     });
 
     return {
@@ -406,6 +401,7 @@ const createAuthService = ({
       user,
       userSession,
       oldAuthSessionId: payload.sessionId,
+      oldRefreshToken: refreshToken,
     });
 
     return rotatedSession;

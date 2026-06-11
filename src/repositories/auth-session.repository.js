@@ -1,14 +1,16 @@
 import { AuthSession } from "../models/auth-session.model.js";
 
-const createAuthSession = (payload) => AuthSession.create(payload);
+const createAuthSession = (payload, options = {}) =>
+  AuthSession.create([payload], options).then(([doc]) => doc);
 
-const findAuthSessionById = (sessionId) => AuthSession.findOne({ sessionId });
+const findAuthSessionById = (sessionId, options = {}) =>
+  AuthSession.findOne({ sessionId }, null, options);
 
-const findAuthSessionsByUserSessionId = (userSessionId) =>
-  AuthSession.find({ userSessionId }).sort({ createdAt: -1 });
+const findAuthSessionsByUserSessionId = (userSessionId, options = {}) =>
+  AuthSession.find({ userSessionId }, null, options).sort({ createdAt: -1 });
 
-const findAuthSessionsByUserId = (userId) =>
-  AuthSession.find({ userId }).sort({ createdAt: -1 });
+const findAuthSessionsByUserId = (userId, options = {}) =>
+  AuthSession.find({ userId }, null, options).sort({ createdAt: -1 });
 
 const updateAuthSessionById = (sessionId, payload, options = {}) =>
   AuthSession.findOneAndUpdate({ sessionId }, payload, {
@@ -16,7 +18,7 @@ const updateAuthSessionById = (sessionId, payload, options = {}) =>
     ...options,
   });
 
-const revokeAuthSessionsByUserSessionId = (userSessionId) =>
+const revokeAuthSessionsByUserSessionId = (userSessionId, options = {}) =>
   AuthSession.updateMany(
     {
       userSessionId,
@@ -25,6 +27,7 @@ const revokeAuthSessionsByUserSessionId = (userSessionId) =>
     {
       revokedAt: new Date(),
     },
+    options,
   );
 
 export {

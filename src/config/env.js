@@ -11,6 +11,7 @@ const env = {
   resendApiKey: process.env.RESEND_API_KEY ?? "",
   emailFrom: process.env.EMAIL_FROM ?? "",
   appName: process.env.APP_NAME ?? "Backend API",
+  release: process.env.APP_RELEASE ?? process.env.npm_package_version ?? null,
   googleClientId: process.env.GOOGLE_CLIENT_ID ?? "",
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET ?? "",
   googleCallbackUrl: process.env.GOOGLE_CALLBACK_URL ?? "",
