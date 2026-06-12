@@ -46,7 +46,7 @@ const createEmailService = ({
 
     const { data, error } = await resend.emails.send({
       from: fromEmail,
-      to: "okoyedav7@gmail.com",
+      to,
       subject,
       text,
       html,
