@@ -21,7 +21,7 @@ app.use(requestContext);
 
 app.use(
   cors({
-    origin: env.clientUrl || "http://localhost:3000",
+    origin: env.clientUrl,
     credentials: true,
   }),
 );
