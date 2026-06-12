@@ -480,27 +480,55 @@ const createAuthService = ({
       };
     }
 
-    try {
-      const response = await fetch(`https://ipapi.co/${ipAddress}/json/`);
+    const providers = [
+      {
+        url: `https://ipapi.co/${encodeURIComponent(ipAddress)}/json/`,
+        parse: (data) => ({
+          city: data.city ?? null,
+          region: data.region ?? null,
+          country: data.country_name ?? null,
+          failed: Boolean(data.error),
+        }),
+      },
+      {
+        url: `https://ipwho.is/${encodeURIComponent(ipAddress)}`,
+        parse: (data) => ({
+          city: data.city ?? null,
+          region: data.region ?? null,
+          country: data.country ?? null,
+          failed: data.success === false,
+        }),
+      },
+    ];
 
-      if (!response.ok) {
-        throw new Error("IP location lookup failed");
+    for (const provider of providers) {
+      try {
+        const response = await fetch(provider.url, {
+          signal: AbortSignal.timeout(3000),
+        });
+
+        if (!response.ok) {
+          throw new Error(`Location provider returned ${response.status}`);
+        }
+
+        const { failed, ...location } = provider.parse(await response.json());
+
+        if (!failed && Object.values(location).some(Boolean)) {
+          return location;
+        }
+      } catch (error) {
+        console.warn("IP location lookup failed", {
+          provider: new URL(provider.url).hostname,
+          message: error.message,
+        });
       }
-
-      const data = await response.json();
-
-      return {
-        city: data.city ?? null,
-        region: data.region ?? null,
-        country: data.country_name ?? null,
-      };
-    } catch (_error) {
-      return {
-        city: null,
-        region: null,
-        country: null,
-      };
     }
+
+    return {
+      city: null,
+      region: null,
+      country: null,
+    };
   };
 
   return {
