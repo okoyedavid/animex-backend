@@ -1,11 +1,13 @@
 const isProduction = process.env.NODE_ENV === "production";
 
+const productionDomain = isProduction ? ".animex.okoyedavid.com" : undefined;
 const getAuthCookieSameSite = () => (isProduction ? "none" : "lax");
 
 const getAccessTokenCookieOptions = () => ({
   httpOnly: true,
   secure: isProduction,
   sameSite: getAuthCookieSameSite(),
+  domain: productionDomain,
   path: "/",
   maxAge: 15 * 60 * 1000,
 });
@@ -14,7 +16,8 @@ const getRefreshTokenCookieOptions = () => ({
   httpOnly: true,
   secure: isProduction,
   sameSite: getAuthCookieSameSite(),
-  path: "/api/auth",
+  domain: productionDomain,
+  path: "/",
   maxAge: 7 * 24 * 60 * 60 * 1000,
 });
 
